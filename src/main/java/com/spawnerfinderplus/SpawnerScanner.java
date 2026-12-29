@@ -2,7 +2,13 @@ package com.spawnerfinderplus;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.block.entity.MobSpawnerBlockEntity;
 import net.minecraft.block.entity.TrialSpawnerBlockEntity;
@@ -19,20 +25,67 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.chunk.WorldChunk;
 
 /**
- * Zero-lag spawner scanner that inspects only chunk block entities every 15 ticks.
+ * Zero-lag spawner scanner that inspects only loaded chunk block entities every 10 ticks,
+ * prunes broken/unloaded spawners every tick, and clears state on world/dimension/teleport changes.
  */
 public final class SpawnerScanner {
-    public static final int SCAN_INTERVAL_TICKS = 15;
-    public static final int MAX_DISPLAYED_SPAWNERS = 4;
+    public static final int SCAN_INTERVAL_TICKS = 10;
+    public static final int MAX_DISPLAYED_SPAWNERS = 3;
+    private static final double TELEPORT_RESET_DISTANCE_SQ = 64.0 * 64.0;
 
     private static int tickCounter = 0;
-    private static volatile List<SpawnerInfo> nearbySpawners = List.of();
+    private static ClientWorld lastWorld = null;
+    private static double lastPlayerX = Double.NaN;
+    private static double lastPlayerY = Double.NaN;
+    private static double lastPlayerZ = Double.NaN;
+
+    private static final Map<BlockPos, Long> FIRST_SEEN_TIMES = new HashMap<>();
+    private static volatile List<SpawnerInfo> activeSpawners = List.of();
 
     private SpawnerScanner() {
     }
 
-    public static List<SpawnerInfo> getNearbySpawners() {
-        return nearbySpawners;
+    public static List<SpawnerInfo> getActiveSpawners() {
+        return activeSpawners;
+    }
+
+    public static void clear() {
+        activeSpawners = List.of();
+        FIRST_SEEN_TIMES.clear();
+        tickCounter = 0;
+        lastWorld = null;
+        lastPlayerX = Double.NaN;
+        lastPlayerY = Double.NaN;
+        lastPlayerZ = Double.NaN;
+    }
+
+    /**
+     * Strictly verifies that a spawner still exists in a loaded chunk, has a spawner BlockState,
+     * and has a live, non-removed spawner BlockEntity.
+     */
+    public static boolean isValidSpawner(ClientWorld world, BlockPos pos) {
+        if (world == null || pos == null) {
+            return false;
+        }
+
+        int chunkX = pos.getX() >> 4;
+        int chunkZ = pos.getZ() >> 4;
+        ClientChunkManager chunkManager = world.getChunkManager();
+        if (!chunkManager.isChunkLoaded(chunkX, chunkZ) || chunkManager.getWorldChunk(chunkX, chunkZ) == null) {
+            return false;
+        }
+
+        BlockState state = world.getBlockState(pos);
+        if (!state.isOf(Blocks.SPAWNER) && !state.isOf(Blocks.TRIAL_SPAWNER)) {
+            return false;
+        }
+
+        BlockEntity blockEntity = world.getBlockEntity(pos);
+        if (blockEntity == null || blockEntity.isRemoved()) {
+            return false;
+        }
+
+        return blockEntity instanceof MobSpawnerBlockEntity || blockEntity instanceof TrialSpawnerBlockEntity;
     }
 
     public static void onClientTick(MinecraftClient client) {
@@ -40,11 +93,38 @@ public final class SpawnerScanner {
         ClientPlayerEntity player = client.player;
 
         if (world == null || player == null) {
-            if (!nearbySpawners.isEmpty()) {
-                nearbySpawners = List.of();
+            if (!activeSpawners.isEmpty() || lastWorld != null) {
+                clear();
             }
-            tickCounter = 0;
             return;
+        }
+
+        double px = player.getX();
+        double py = player.getY();
+        double pz = player.getZ();
+
+        // Detect world/dimension change or large teleport
+        boolean worldChanged = world != lastWorld;
+        boolean teleported = false;
+        if (!worldChanged && !Double.isNaN(lastPlayerX)) {
+            double dx = px - lastPlayerX;
+            double dy = py - lastPlayerY;
+            double dz = pz - lastPlayerZ;
+            teleported = (dx * dx + dy * dy + dz * dz) > TELEPORT_RESET_DISTANCE_SQ;
+        }
+
+        lastWorld = world;
+        lastPlayerX = px;
+        lastPlayerY = py;
+        lastPlayerZ = pz;
+
+        if (worldChanged || teleported) {
+            activeSpawners = List.of();
+            FIRST_SEEN_TIMES.clear();
+            tickCounter = SCAN_INTERVAL_TICKS; // trigger immediate fresh scan
+        } else {
+            // Prune any broken/looted/unloaded spawners every single tick
+            pruneInvalidSpawners(world);
         }
 
         if (++tickCounter < SCAN_INTERVAL_TICKS) {
@@ -52,10 +132,34 @@ public final class SpawnerScanner {
         }
         tickCounter = 0;
 
-        scanLoadedChunks(client, world, player);
+        rebuildFromLoadedChunks(client, world, player);
     }
 
-    private static void scanLoadedChunks(MinecraftClient client, ClientWorld world, ClientPlayerEntity player) {
+    private static void pruneInvalidSpawners(ClientWorld world) {
+        List<SpawnerInfo> current = activeSpawners;
+        if (current.isEmpty()) {
+            return;
+        }
+
+        List<SpawnerInfo> stillValid = null;
+        for (int i = 0; i < current.size(); i++) {
+            SpawnerInfo info = current.get(i);
+            if (!isValidSpawner(world, info.pos())) {
+                if (stillValid == null) {
+                    stillValid = new ArrayList<>(current.subList(0, i));
+                }
+                FIRST_SEEN_TIMES.remove(info.pos());
+            } else if (stillValid != null) {
+                stillValid.add(info);
+            }
+        }
+
+        if (stillValid != null) {
+            activeSpawners = stillValid.isEmpty() ? List.of() : List.copyOf(stillValid);
+        }
+    }
+
+    private static void rebuildFromLoadedChunks(MinecraftClient client, ClientWorld world, ClientPlayerEntity player) {
         ClientChunkManager chunkManager = world.getChunkManager();
         int viewDistance = client.options.getClampedViewDistance();
         int centerChunkX = player.getBlockX() >> 4;
@@ -64,52 +168,63 @@ public final class SpawnerScanner {
         double playerX = player.getX();
         double playerY = player.getY();
         double playerZ = player.getZ();
+        long now = System.currentTimeMillis();
 
         List<SpawnerInfo> found = new ArrayList<>();
+        Set<BlockPos> seenPositions = new HashSet<>();
 
         for (int cx = centerChunkX - viewDistance; cx <= centerChunkX + viewDistance; cx++) {
             for (int cz = centerChunkZ - viewDistance; cz <= centerChunkZ + viewDistance; cz++) {
+                if (!chunkManager.isChunkLoaded(cx, cz)) {
+                    continue;
+                }
                 WorldChunk chunk = chunkManager.getWorldChunk(cx, cz);
                 if (chunk == null) {
                     continue;
                 }
 
                 for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+                    if (blockEntity == null || blockEntity.isRemoved()) {
+                        continue;
+                    }
+
+                    BlockPos pos = blockEntity.getPos();
+                    if (!isValidSpawner(world, pos)) {
+                        continue;
+                    }
+
+                    BlockPos immutablePos = pos.toImmutable();
                     if (blockEntity instanceof MobSpawnerBlockEntity mobSpawner) {
-                        BlockPos pos = mobSpawner.getPos();
-                        double distSq = squaredDistanceToCenter(pos, playerX, playerY, playerZ);
-                        String label = resolveMobSpawnerName(mobSpawner, world, pos);
-                        found.add(new SpawnerInfo(pos.toImmutable(), label, distSq, false, false));
+                        String label = resolveMobSpawnerName(mobSpawner, world, immutablePos);
+                        long firstSeen = FIRST_SEEN_TIMES.computeIfAbsent(immutablePos, k -> now);
+                        seenPositions.add(immutablePos);
+                        found.add(new SpawnerInfo(immutablePos, label, false, false, firstSeen));
                     } else if (blockEntity instanceof TrialSpawnerBlockEntity trialSpawner) {
-                        BlockPos pos = trialSpawner.getPos();
-                        double distSq = squaredDistanceToCenter(pos, playerX, playerY, playerZ);
                         TrialSpawnerLogic logic = trialSpawner.getSpawner();
                         boolean ominous = logic != null && logic.isOminous();
                         String label = resolveTrialSpawnerName(trialSpawner, world);
-                        found.add(new SpawnerInfo(pos.toImmutable(), label, distSq, true, ominous));
+                        long firstSeen = FIRST_SEEN_TIMES.computeIfAbsent(immutablePos, k -> now);
+                        seenPositions.add(immutablePos);
+                        found.add(new SpawnerInfo(immutablePos, label, true, ominous, firstSeen));
                     }
                 }
             }
         }
 
+        // Remove stale fade-in timestamps for spawners no longer present
+        FIRST_SEEN_TIMES.keySet().retainAll(seenPositions);
+
         if (found.isEmpty()) {
-            nearbySpawners = List.of();
+            activeSpawners = List.of();
             return;
         }
 
-        found.sort(Comparator.comparingDouble(SpawnerInfo::distanceSq));
+        found.sort(Comparator.comparingDouble(info -> info.squaredDistanceTo(playerX, playerY, playerZ)));
         if (found.size() > MAX_DISPLAYED_SPAWNERS) {
-            nearbySpawners = List.copyOf(found.subList(0, MAX_DISPLAYED_SPAWNERS));
+            activeSpawners = List.copyOf(found.subList(0, MAX_DISPLAYED_SPAWNERS));
         } else {
-            nearbySpawners = List.copyOf(found);
+            activeSpawners = List.copyOf(found);
         }
-    }
-
-    private static double squaredDistanceToCenter(BlockPos pos, double px, double py, double pz) {
-        double dx = (pos.getX() + 0.5) - px;
-        double dy = (pos.getY() + 0.5) - py;
-        double dz = (pos.getZ() + 0.5) - pz;
-        return dx * dx + dy * dy + dz * dz;
     }
 
     private static String resolveMobSpawnerName(MobSpawnerBlockEntity spawner, ClientWorld world, BlockPos pos) {
