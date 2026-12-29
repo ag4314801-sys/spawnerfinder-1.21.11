@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "spawnerfinderplus",
+  "version": "${version}",
+  "name": "SpawnerFinder+",
+  "description": "Zero-lag client-side HUD and lightweight in-world labels for nearby Monster Spawners and Trial Spawners.",
+  "authors": [
+    "SpawnerFinder+"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.spawnerfinderplus.SpawnerFinderClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "minecraft": "~${minecraft_version}",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
